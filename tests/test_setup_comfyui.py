@@ -498,6 +498,138 @@ class LifecycleTests(WorkspaceTest):
         self.assertIn("http://127.0.0.1:8188", command)
         self.assertIn("127.0.0.1:8188", command)
 
+    def test_pinggy_matches_free_and_standard_domains_and_uses_non_interactive_ssh(self):
+        command = app.tunnel_command("pinggy", "127.0.0.1", 8189, "/bin/cloudflared")
+        self.assertIn("-n", command)
+        self.assertIn("StrictHostKeyChecking=no", command)
+        self.assertIn("UserKnownHostsFile=/dev/null", command)
+        self.assertEqual(
+            app.tunnel_url("pinggy", "http://abc.a.free.pinggy.link\nhttps://abc.a.free.pinggy.link\n"),
+            "https://abc.a.free.pinggy.link",
+        )
+        self.assertEqual(
+            app.tunnel_url("pinggy", "https://xyz.run.pinggy-free.link\n"),
+            "https://xyz.run.pinggy-free.link",
+        )
+
+    def test_wait_for_tunnel_detects_cloudflare_429_immediately(self):
+        log_path = self.runtime / "dashboard_tunnel.log"
+        log_path.write_text(
+            "2026-12-10T16:07:47Z INF Requesting new quick Tunnel on trycloudflare.com...\n"
+            "quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed\n",
+            encoding="utf-8",
+        )
+        proc = mock.Mock()
+        proc.poll.return_value = 1
+        with self.assertRaises(app.CloudflareRateLimitError):
+            app.wait_for_tunnel(proc, log_path, "cloudflare", timeout=5)
+
+    def test_dashboard_auto_falls_back_from_cloudflare_429_to_pinggy_and_keeps_ngrok_comfy(self):
+        args = mock.Mock(
+            host="127.0.0.1", port=8188, dashboard_port=8189, extra_args="",
+            tunnel="ngrok", dashboard_tunnel="auto", web_optimizations=False,
+        )
+        launched = []
+        def launch(command, cwd, logfile):
+            entry = {"pid": len(launched) + 1, "identity": "ticks", "log": str(logfile)}
+            launched.append(command)
+            return mock.Mock(), entry
+        def wait_tunnel(proc, log_path, provider, timeout=75):
+            if provider == "cloudflare":
+                raise app.CloudflareRateLimitError("429")
+            if provider == "pinggy":
+                return "https://dash.a.free.pinggy.link"
+            if provider == "ngrok":
+                return "https://comfy.ngrok-free.app"
+            raise AssertionError(f"Unexpected provider {provider}")
+        with mock.patch.object(app, "CLOUDFLARE_RETRY_DELAY", 0), \
+             mock.patch.object(app, "port_open", return_value=False), \
+             mock.patch.object(app, "launch_detached", side_effect=launch), \
+             mock.patch.object(app, "wait_for_service"), \
+             mock.patch.object(app, "wait_for_tunnel", side_effect=wait_tunnel), \
+             mock.patch.object(app.shutil, "which", side_effect=lambda cmd: "/usr/bin/" + cmd if cmd == "ssh" else None), \
+             mock.patch.object(app, "stop_process"):
+            app.launch_stack(args, self.comfy, self.runtime, "hf", Path("cloudflared"), Path("ngrok"), self.runtime / "ngrok.yml")
+        state = app.load_json(self.runtime / "state.json")
+        self.assertEqual(state["dashboard_tunnel"], "pinggy")
+        self.assertEqual(state["dashboard_url"], "https://dash.a.free.pinggy.link")
+        self.assertEqual(state["tunnel"], "ngrok")
+        self.assertEqual(state["comfy_url"], "https://comfy.ngrok-free.app")
+
+    def test_dashboard_auto_continues_without_dashboard_tunnel_when_all_fallbacks_fail(self):
+        args = mock.Mock(
+            host="127.0.0.1", port=8188, dashboard_port=8189, extra_args="",
+            tunnel="ngrok", dashboard_tunnel="auto", web_optimizations=False,
+        )
+        def launch(command, cwd, logfile):
+            return mock.Mock(), {"pid": 1, "identity": "ticks", "log": str(logfile)}
+        def wait_tunnel(proc, log_path, provider, timeout=75):
+            if provider == "ngrok":
+                return "https://comfy.ngrok-free.app"
+            raise app.CloudflareRateLimitError("429") if provider == "cloudflare" else RuntimeError("failed")
+        with mock.patch.object(app, "CLOUDFLARE_RETRY_DELAY", 0), \
+             mock.patch.object(app, "port_open", return_value=False), \
+             mock.patch.object(app, "launch_detached", side_effect=launch), \
+             mock.patch.object(app, "wait_for_service"), \
+             mock.patch.object(app, "wait_for_tunnel", side_effect=wait_tunnel), \
+             mock.patch.object(app.shutil, "which", return_value=None), \
+             mock.patch.object(app, "stop_process"):
+            app.launch_stack(args, self.comfy, self.runtime, "hf", Path("cloudflared"), Path("ngrok"), self.runtime / "ngrok.yml")
+        state = app.load_json(self.runtime / "state.json")
+        self.assertEqual(state["dashboard_tunnel"], "none")
+        self.assertEqual(state["dashboard_url"], "")
+        self.assertNotIn("dashboard_tunnel", state["services"])
+        self.assertEqual(state["comfy_url"], "https://comfy.ngrok-free.app")
+
+    def test_comfy_cloudflare_429_skips_repeat_and_falls_back_to_pinggy(self):
+        args = mock.Mock(
+            host="127.0.0.1", port=8188, dashboard_port=8189, extra_args="",
+            tunnel="cloudflare", dashboard_tunnel="auto", web_optimizations=False,
+        )
+        calls = []
+        def launch(command, cwd, logfile):
+            return mock.Mock(), {"pid": len(calls) + 1, "identity": "ticks", "log": str(logfile)}
+        def wait_tunnel(proc, log_path, provider, timeout=75):
+            calls.append(provider)
+            if provider == "cloudflare":
+                raise app.CloudflareRateLimitError("429")
+            return f"https://{len(calls)}.a.free.pinggy.link"
+        with mock.patch.object(app, "CLOUDFLARE_RETRY_DELAY", 0), \
+             mock.patch.object(app, "port_open", return_value=False), \
+             mock.patch.object(app, "launch_detached", side_effect=launch), \
+             mock.patch.object(app, "wait_for_service"), \
+             mock.patch.object(app, "wait_for_tunnel", side_effect=wait_tunnel), \
+             mock.patch.object(app.shutil, "which", side_effect=lambda cmd: "/usr/bin/ssh" if cmd == "ssh" else None), \
+             mock.patch.object(app, "stop_process"):
+            app.launch_stack(args, self.comfy, self.runtime, "hf", Path("cloudflared"))
+        state = app.load_json(self.runtime / "state.json")
+        # Cloudflare should only be tried once (for dashboard) and skipped for comfy once 429 is known.
+        self.assertEqual(calls, ["cloudflare", "pinggy", "pinggy"])
+        self.assertEqual(state["dashboard_tunnel"], "pinggy")
+        self.assertEqual(state["tunnel"], "pinggy")
+
+    def test_dashboard_tunnel_none_skips_dashboard_tunnel(self):
+        args = mock.Mock(
+            host="127.0.0.1", port=8188, dashboard_port=8189, extra_args="",
+            tunnel="ngrok", dashboard_tunnel="none", web_optimizations=False,
+        )
+        launched = []
+        def launch(command, cwd, logfile):
+            launched.append(command)
+            return mock.Mock(), {"pid": len(launched), "identity": "ticks", "log": str(logfile)}
+        with mock.patch.object(app, "port_open", return_value=False), \
+             mock.patch.object(app, "launch_detached", side_effect=launch), \
+             mock.patch.object(app, "wait_for_service"), \
+             mock.patch.object(app, "wait_for_tunnel", return_value="https://comfy.ngrok-free.app"):
+            app.launch_stack(args, self.comfy, self.runtime, "hf", None, Path("ngrok"), self.runtime / "ngrok.yml")
+        state = app.load_json(self.runtime / "state.json")
+        self.assertEqual(len(launched), 3)  # comfy, dashboard, comfy_tunnel only
+        self.assertEqual(state["dashboard_tunnel"], "none")
+        self.assertNotIn("dashboard_tunnel", state["services"])
+
+    def test_latent_upscale_models_is_supported_category(self):
+        self.assertIn("latent_upscale_models", app.MODEL_TYPES)
+
     def test_log_tail_is_bounded(self):
         file = self.runtime / "test.log"
         file.write_bytes(b"x" * 100000 + b"END")

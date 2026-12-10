@@ -31,21 +31,32 @@ from pathlib import Path, PurePosixPath
 
 MODEL_TYPES = (
     "checkpoints", "diffusion_models", "unet", "loras", "vae", "text_encoders",
-    "clip", "clip_vision", "controlnet", "upscale_models", "embeddings", "style_models",
+    "clip", "clip_vision", "controlnet", "upscale_models", "latent_upscale_models",
+    "embeddings", "style_models",
 )
 MODEL_EXTENSIONS = {".safetensors", ".sft", ".gguf", ".ckpt", ".pt", ".pth", ".bin", ".onnx",
                     ".pkl", ".pickle", ".torchscript", ".weights", ".tflite", ".h5", ".hdf5", ".model", ".emb"}
 HF_HOSTS = {"huggingface.co", "www.huggingface.co", "hf.co"}
 TUNNEL_PATTERNS = {
     "cloudflare": r"https://[a-zA-Z0-9-]+\.trycloudflare\.com",
-    "pinggy": r"https://[a-zA-Z0-9.-]+\.pinggy\.link",
+    "pinggy": r"https://[a-zA-Z0-9.-]+\.pinggy(?:-free)?\.link",
     "localtunnel": r"https://[a-zA-Z0-9-]+\.loca\.lt",
     "ngrok": r"https://[a-zA-Z0-9.-]+\.ngrok(?:-free)?\.(?:app|dev|io)",
 }
+FALLBACK_TUNNEL_ORDER = ("cloudflare", "pinggy", "localtunnel")
+CLOUDFLARE_RETRY_DELAY = 3
+
+
+class CloudflareRateLimitError(RuntimeError):
+    """Raised when trycloudflare.com rejects quick tunnel provisioning with HTTP 429."""
 
 
 def log_info(message):
     print(f"[INFO] {message}", flush=True)
+
+
+def log_warn(message):
+    print(f"[WARN] {message}", flush=True)
 
 
 def run_cmd(cmd, cwd=None, check=True):
@@ -299,14 +310,33 @@ def tail_log(path, limit=24000):
         return ""
 
 
+def is_cloudflare_rate_limit(output):
+    lowered = output.lower()
+    return ("status 429" in lowered or "429 too many requests" in lowered
+            or "tunnelstore request failed" in lowered)
+
+
+def tunnel_provider_available(provider, cloudflared=None, ngrok=None, ngrok_config=None):
+    if provider == "cloudflare":
+        return bool(cloudflared)
+    if provider == "pinggy":
+        return bool(shutil.which("ssh"))
+    if provider == "localtunnel":
+        return bool(shutil.which("npx"))
+    if provider == "ngrok":
+        return bool(ngrok and ngrok_config)
+    return False
+
+
 def tunnel_command(provider, host, port, cloudflared, ngrok=None, ngrok_config=None):
     address = connect_host(host)
     if provider == "cloudflare":
         return [str(cloudflared), "tunnel", "--url", f"http://{address}:{port}",
                 "--http-host-header", f"{address}:{port}", "--no-autoupdate"]
     if provider == "pinggy":
-        return ["ssh", "-T", "-o", "StrictHostKeyChecking=accept-new", "-o", "ExitOnForwardFailure=yes",
-                "-o", "ServerAliveInterval=30", "-p", "443", f"-R0:{address}:{port}", "a.pinggy.io"]
+        return ["ssh", "-T", "-n", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30",
+                "-p", "443", f"-R0:{address}:{port}", "a.pinggy.io"]
     if provider == "ngrok":
         if not ngrok or not ngrok_config:
             raise ValueError("Executable dan konfigurasi ngrok belum disiapkan.")
@@ -336,11 +366,19 @@ def tunnel_url(provider, output):
 def wait_for_tunnel(proc, log_path, provider, timeout=75):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            raise RuntimeError(f"Tunnel {provider} keluar. Lihat {log_path}")
-        url = tunnel_url(provider, tail_log(log_path))
+        output = tail_log(log_path)
+        url = tunnel_url(provider, output)
         if url:
             return url
+        if provider == "cloudflare" and is_cloudflare_rate_limit(output):
+            raise CloudflareRateLimitError(
+                f"Tunnel cloudflare terkena rate limit 429 (IP Colab dibatasi trycloudflare.com). Lihat {log_path}")
+        if proc.poll() is not None:
+            output = tail_log(log_path)
+            if provider == "cloudflare" and is_cloudflare_rate_limit(output):
+                raise CloudflareRateLimitError(
+                    f"Tunnel cloudflare terkena rate limit 429 (IP Colab dibatasi trycloudflare.com). Lihat {log_path}")
+            raise RuntimeError(f"Tunnel {provider} keluar. Lihat {log_path}")
         time.sleep(0.5)
     raise RuntimeError(f"URL tunnel {provider} belum tersedia. Lihat {log_path}")
 
@@ -353,11 +391,15 @@ def show_status(runtime, reveal_password=False):
     for name, entry in state.get("services", {}).items():
         status = "RUNNING" if is_running(entry) else "STOPPED"
         print(f"{name}: {status} (PID {entry['pid']}) | log: {entry['log']}")
-    print(f"ComfyUI    : {state.get('comfy_url', '(belum ada tunnel)')}")
-    print(f"Dashboard  : {state.get('dashboard_url', '(belum ada tunnel)')}")
+    print(f"ComfyUI    : {state.get('comfy_url') or '(belum ada tunnel)'}")
+    dashboard_tunnel = state.get("dashboard_tunnel", "cloudflare")
+    dashboard_url = state.get("dashboard_url") or (
+        "(lokal saja / tanpa tunnel)" if dashboard_tunnel == "none" else "(belum ada tunnel)"
+    )
+    print(f"Dashboard  : {dashboard_url}")
     print(f"Lokal      : ComfyUI :{state.get('port')} | dashboard :{state.get('dashboard_port')}")
     if state.get("tunnel"):
-        print(f"Tunnel     : {state['tunnel']} | dashboard: cloudflare")
+        print(f"Tunnel     : {state['tunnel']} | dashboard: {dashboard_tunnel}")
     if reveal_password:
         print(f"Password dashboard: {state.get('password', '')}")
     print(f"State      : {runtime / 'state.json'}")
@@ -1024,6 +1066,101 @@ def comfy_command(args, comfy_dir):
     return command
 
 
+def start_tunnel_with_fallback(
+    name, mode, host, port, comfy_dir, start_fn, state, state_path,
+    cloudflared, ngrok=None, ngrok_config=None, allow_none=False,
+    cloudflare_rate_limited=None,
+):
+    if mode == "none":
+        return "none", ""
+    if cloudflare_rate_limited is None:
+        cloudflare_rate_limited = [False]
+
+    def available_fallbacks(exclude=()):
+        return [
+            provider for provider in FALLBACK_TUNNEL_ORDER
+            if provider not in exclude
+            and not (provider == "cloudflare" and cloudflare_rate_limited[0])
+            and tunnel_provider_available(provider, cloudflared, ngrok, ngrok_config)
+        ]
+
+    def attempt(provider, timeout=75):
+        proc, log_path = start_fn(
+            name, tunnel_command(provider, host, port, cloudflared, ngrok, ngrok_config), comfy_dir)
+        try:
+            url = wait_for_tunnel(proc, log_path, provider, timeout=timeout)
+            return provider, url
+        except BaseException:
+            stop_process(state.get("services", {}).get(name))
+            raise
+
+    def attempt_cloudflare(timeout=75):
+        try:
+            return attempt("cloudflare", timeout=timeout)
+        except CloudflareRateLimitError:
+            if CLOUDFLARE_RETRY_DELAY > 0:
+                log_warn(f"{name}: Cloudflare Quick Tunnel terkena rate limit 429; "
+                         f"mencoba ulang dalam {CLOUDFLARE_RETRY_DELAY} detik...")
+                time.sleep(CLOUDFLARE_RETRY_DELAY)
+                try:
+                    return attempt("cloudflare", timeout=timeout)
+                except CloudflareRateLimitError:
+                    cloudflare_rate_limited[0] = True
+                    raise
+            cloudflare_rate_limited[0] = True
+            raise
+
+    last_error = None
+    if mode == "auto":
+        candidates = available_fallbacks()
+        if not candidates:
+            last_error = RuntimeError(f"Tidak ada provider tunnel yang tersedia untuk {name}.")
+        for provider in candidates:
+            timeout = 45 if provider == "cloudflare" else 30
+            try:
+                if provider == "cloudflare":
+                    return attempt_cloudflare(timeout=timeout)
+                return attempt(provider, timeout=timeout)
+            except RuntimeError as exc:
+                last_error = exc
+                log_warn(f"{name} ({provider}) gagal: {exc}")
+        state["services"].pop(name, None)
+        save_json(state_path, state)
+        if allow_none:
+            log_warn(f"Semua tunnel untuk {name} gagal. Melanjutkan tanpa tunnel publik "
+                     f"(layanan tetap aktif lokal di {connect_host(host)}:{port}).")
+            return "none", ""
+        raise last_error
+
+    if mode == "cloudflare":
+        if not cloudflare_rate_limited[0]:
+            try:
+                return attempt_cloudflare()
+            except CloudflareRateLimitError as exc:
+                last_error = exc
+                log_warn(f"{name} (cloudflare) terkena rate limit 429: {exc}")
+        else:
+            log_warn(f"{name}: Melewati cloudflare karena IP Colab sedang terkena rate limit 429.")
+        fallbacks = available_fallbacks(exclude=("cloudflare",))
+        for provider in fallbacks:
+            log_warn(f"{name}: Beralih otomatis ke tunnel {provider}...")
+            try:
+                return attempt(provider, timeout=30)
+            except RuntimeError as exc:
+                last_error = exc
+                log_warn(f"{name} fallback ({provider}) gagal: {exc}")
+        if allow_none:
+            state["services"].pop(name, None)
+            save_json(state_path, state)
+            log_warn(f"Tunnel {name} tidak tersedia. Melanjutkan tanpa tunnel publik.")
+            return "none", ""
+        if last_error is not None:
+            raise last_error
+        return attempt("cloudflare")
+
+    return attempt(mode)
+
+
 def launch_stack(args, comfy_dir, runtime, hf_command, cloudflared, ngrok=None, ngrok_config=None):
     state_path = runtime / "state.json"
     old = load_json(state_path)
@@ -1033,9 +1170,12 @@ def launch_stack(args, comfy_dir, runtime, hf_command, cloudflared, ngrok=None, 
     for host, port in ((args.host, args.port), ("127.0.0.1", args.dashboard_port)):
         if port_open(host, port):
             raise RuntimeError(f"Port {host}:{port} sudah dipakai proses lain.")
+    raw_dashboard_tunnel = getattr(args, "dashboard_tunnel", None)
+    dashboard_tunnel_mode = raw_dashboard_tunnel if isinstance(raw_dashboard_tunnel, str) else "cloudflare"
     state = {"host": args.host, "port": args.port, "dashboard_port": args.dashboard_port,
              "comfy_dir": str(comfy_dir), "python_command": sys.executable, "hf_command": hf_command,
-             "password": old.get("password") or secrets.token_urlsafe(24), "tunnel": args.tunnel, "services": {}}
+             "password": old.get("password") or secrets.token_urlsafe(24), "tunnel": args.tunnel,
+             "dashboard_tunnel": dashboard_tunnel_mode, "services": {}}
     save_json(state_path, state)
 
     def start(name, command, cwd):
@@ -1052,36 +1192,57 @@ def launch_stack(args, comfy_dir, runtime, hf_command, cloudflared, ngrok=None, 
              "--dir", str(comfy_dir), "--dashboard-port", str(args.dashboard_port), "--serve-dashboard"], comfy_dir)
         wait_for_service(dashboard_proc, "127.0.0.1", args.dashboard_port, dashboard_log, timeout=30)
         # Bring provisioning online first, even while ComfyUI imports GPU dependencies.
-        dashboard_tunnel, dashboard_tunnel_log = start("dashboard_tunnel", tunnel_command(
-            "cloudflare", "127.0.0.1", args.dashboard_port, cloudflared), comfy_dir)
-        state["dashboard_url"] = wait_for_tunnel(dashboard_tunnel, dashboard_tunnel_log, "cloudflare")
+        cloudflare_rate_limited = [False]
+        dashboard_provider, dashboard_url = start_tunnel_with_fallback(
+            "dashboard_tunnel", dashboard_tunnel_mode, "127.0.0.1", args.dashboard_port,
+            comfy_dir, start, state, state_path, cloudflared, ngrok, ngrok_config,
+            allow_none=(dashboard_tunnel_mode == "auto"),
+            cloudflare_rate_limited=cloudflare_rate_limited,
+        )
+        state["dashboard_tunnel"] = dashboard_provider
+        state["dashboard_url"] = dashboard_url
         save_json(state_path, state)
-        print(f"\nDashboard: {state['dashboard_url']}\nPassword : {state['password']}\n", flush=True)
+        if dashboard_url:
+            print(f"\nDashboard ({dashboard_provider}): {dashboard_url}\nPassword : {state['password']}\n", flush=True)
+        else:
+            print(f"\nDashboard lokal: http://127.0.0.1:{args.dashboard_port} (tanpa tunnel publik)\n"
+                  f"Password : {state['password']}\n", flush=True)
         wait_for_service(comfy_proc, args.host, args.port, comfy_log)
-        comfy_tunnel, comfy_tunnel_log = start("comfy_tunnel", tunnel_command(
-            args.tunnel, args.host, args.port, cloudflared, ngrok, ngrok_config), comfy_dir)
-        state["comfy_url"] = wait_for_tunnel(comfy_tunnel, comfy_tunnel_log, args.tunnel)
+        comfy_provider, comfy_url = start_tunnel_with_fallback(
+            "comfy_tunnel", args.tunnel, args.host, args.port,
+            comfy_dir, start, state, state_path, cloudflared, ngrok, ngrok_config,
+            allow_none=False,
+            cloudflare_rate_limited=cloudflare_rate_limited,
+        )
+        state["tunnel"] = comfy_provider
+        state["comfy_url"] = comfy_url
         save_json(state_path, state)
         show_status(runtime, reveal_password=True)
-        if args.tunnel == "localtunnel":
+        if "localtunnel" in (comfy_provider, dashboard_provider):
             log_info("Jika Localtunnel meminta password, gunakan IP publik runtime Colab.")
-        if args.tunnel == "ngrok":
+        if "ngrok" in (comfy_provider, dashboard_provider):
             log_info("ngrok aktif tanpa inspeksi HTTP. Jika muncul halaman Visit Site, lanjutkan sekali di browser.")
-        log_info("ComfyUI, dashboard, dan kedua tunnel berjalan dengan nohup. Terminal boleh ditutup.")
+        if "pinggy" in (comfy_provider, dashboard_provider):
+            log_info("Pinggy gratis aktif sekitar 60 menit per sesi. Untuk sesi panjang ComfyUI, disarankan --tunnel ngrok.")
+        log_info("ComfyUI, dashboard, dan tunnel berjalan dengan nohup. Terminal boleh ditutup.")
     except BaseException:
         stop_stack(runtime, state)
         raise
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="ComfyUI + provisioning dashboard + dua tunnel, memakai nohup (Colab/Linux).")
+    parser = argparse.ArgumentParser(description="ComfyUI + provisioning dashboard + tunnel, memakai nohup (Colab/Linux).")
     parser.add_argument("--dir", type=Path, default=get_default_base_dir() / "ComfyUI",
                         help="Root ComfyUI, berisi main.py dan models/ (default Colab: /content/ComfyUI)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8188)
     parser.add_argument("--dashboard-port", type=int, default=8189)
-    parser.add_argument("--tunnel", choices=list(TUNNEL_PATTERNS), default="cloudflare",
-                        help="Tunnel ComfyUI; ngrok meminta authtoken (atau NGROK_AUTHTOKEN). Dashboard selalu Cloudflare")
+    parser.add_argument("--tunnel", choices=["auto", *TUNNEL_PATTERNS], default="cloudflare",
+                        help="Tunnel ComfyUI (default: cloudflare dengan fallback otomatis jika 429); "
+                             "ngrok meminta authtoken (atau NGROK_AUTHTOKEN)")
+    parser.add_argument("--dashboard-tunnel", choices=["auto", *TUNNEL_PATTERNS, "none"], default="auto",
+                        help="Tunnel dashboard (default: auto = coba cloudflare, fallback pinggy/localtunnel, "
+                             "atau lanjut lokal saja jika semua gagal; pilih 'none' untuk tanpa tunnel dashboard)")
     parser.add_argument("--web-optimizations", action=argparse.BooleanOptionalAction, default=True,
                         help="Kompresi respons API dan preview 256px jika didukung ComfyUI (default: aktif)")
     parser.add_argument("--no-manager", action="store_true")
@@ -1143,15 +1304,24 @@ def manage_stack(args, comfy_dir, runtime):
     runtime.mkdir(parents=True, exist_ok=True)
     runtime.chmod(0o700)
     hf_command = install_tools(runtime)
-    cloudflared = install_cloudflared(comfy_dir.parent / ".bin")
-    ngrok = install_ngrok(comfy_dir.parent / ".bin") if args.tunnel == "ngrok" else None
+    requested_tunnels = {args.tunnel, args.dashboard_tunnel}
+    cloudflared = None
+    if requested_tunnels & {"cloudflare", "auto"}:
+        try:
+            cloudflared = install_cloudflared(comfy_dir.parent / ".bin")
+        except Exception as exc:
+            if "cloudflare" in requested_tunnels:
+                raise
+            log_warn(f"Gagal menyiapkan cloudflared ({exc}); akan memakai fallback tunnel.")
+    needs_ngrok = "ngrok" in requested_tunnels
+    ngrok = install_ngrok(comfy_dir.parent / ".bin") if needs_ngrok else None
     if args.install_only:
         log_info("Instalasi selesai. Jalankan kembali dengan --skip-install untuk memulai layanan.")
         return
-    required = {"pinggy": "ssh", "localtunnel": "npx"}.get(args.tunnel)
-    if required and not shutil.which(required):
-        raise RuntimeError(f"Tunnel {args.tunnel} membutuhkan {required} di PATH.")
-    ngrok_config = prepare_ngrok_config(runtime) if args.tunnel == "ngrok" else None
+    for provider, required in (("pinggy", "ssh"), ("localtunnel", "npx")):
+        if provider in requested_tunnels and not shutil.which(required):
+            raise RuntimeError(f"Tunnel {provider} membutuhkan {required} di PATH.")
+    ngrok_config = prepare_ngrok_config(runtime) if needs_ngrok else None
     launch_stack(args, comfy_dir, runtime, hf_command, cloudflared, ngrok, ngrok_config)
 
 
